@@ -1,0 +1,89 @@
+// Contrato gRPC (Protocol Buffers v3) do catálogo de produtos.
+//
+// Fontes oficiais consultadas:
+// - Guia da linguagem Proto3: https://protobuf.dev/programming-guides/proto3/
+// - Conceitos centrais de gRPC: https://grpc.io/docs/what-is-grpc/core-concepts/
+//
+// Notas didáticas:
+// 1. Cada campo possui uma tag numérica (1, 2, 3...) usada no formato binário (wire format).
+//    Nunca reutilize nem mude o número de um campo já publicado em produção.
+// 2. Em proto3, todo enum deve começar pelo valor 0 (*_UNSPECIFIED), pois 0 é o valor padrão
+//    quando um campo não é enviado na mensagem.
+// 3. Protocol Buffers não possui tipo decimal exato (BigDecimal). Nunca use double/float
+//    para dinheiro por causa de imprecisão binária IEEE 754; represente valores monetários
+//    em centavos (int64) acompanhados do código ISO da moeda.
+syntax = "proto3";
+
+package product.v1;
+
+option java_multiple_files = true;
+// Pacote dedicado de contratos IDL fora do basePackage da aplicação, mantendo
+// o core hexagonal isolado e livre de acoplamento entre módulos de negócio.
+option java_package = "com.example.contracts.product.v1";
+option java_outer_classname = "ProductCatalogProto";
+
+// Categorias válidas de produto no contrato de transporte.
+enum ProductCategoryProto {
+  PRODUCT_CATEGORY_PROTO_UNSPECIFIED = 0;
+  PRODUCT_CATEGORY_PROTO_ELECTRONICS = 1;
+  PRODUCT_CATEGORY_PROTO_BOOKS = 2;
+  PRODUCT_CATEGORY_PROTO_HOME = 3;
+  PRODUCT_CATEGORY_PROTO_OTHER = 4;
+}
+
+// Requisição para criação de produto via Unary RPC.
+message CreateProductGrpcRequest {
+  string sku = 1;
+  string name = 2;
+  ProductCategoryProto category = 3;
+  int64 price_in_cents = 4;
+  string currency = 5;
+  int32 initial_stock = 6;
+}
+
+// Requisição para consulta de produto por UUID via Unary RPC.
+message GetProductGrpcRequest {
+  string product_id = 1;
+}
+
+// Requisição para reserva atômica de estoque via Unary RPC.
+message ReserveStockGrpcRequest {
+  string product_id = 1;
+  int32 quantity = 2;
+}
+
+// Requisição para listagem contínua de produtos via Server-Streaming RPC.
+message StreamProductsGrpcRequest {
+  // Quando UNSPECIFIED, transmite produtos de todas as categorias.
+  ProductCategoryProto category_filter = 1;
+  // Limite máximo de itens transmitidos no stream (padrão 20 se <= 0).
+  int32 max_results = 2;
+}
+
+// Representação de transporte de um produto retornado pelo servidor gRPC.
+message ProductGrpcResponse {
+  string id = 1;
+  string sku = 2;
+  string name = 3;
+  ProductCategoryProto category = 4;
+  int64 price_in_cents = 5;
+  string currency = 6;
+  int32 stock_quantity = 7;
+  string created_at = 8;
+}
+
+// Serviço gRPC que demonstra os padrões Unary RPC e Server-Streaming RPC.
+service ProductCatalogService {
+  // Unary RPC (1 requisição -> 1 resposta): cria um produto no catálogo.
+  rpc CreateProduct(CreateProductGrpcRequest) returns (ProductGrpcResponse);
+
+  // Unary RPC (1 requisição -> 1 resposta): consulta um produto pelo UUID.
+  rpc GetProduct(GetProductGrpcRequest) returns (ProductGrpcResponse);
+
+  // Unary RPC (1 requisição -> 1 resposta): reserva estoque de forma atômica.
+  rpc ReserveStock(ReserveStockGrpcRequest) returns (ProductGrpcResponse);
+
+  // Server-Streaming RPC (1 requisição -> N respostas em HTTP/2):
+  // transmite os produtos encontrados item a item pelo canal de resposta.
+  rpc StreamProducts(StreamProductsGrpcRequest) returns (stream ProductGrpcResponse);
+}

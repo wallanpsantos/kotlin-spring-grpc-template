@@ -1,0 +1,12 @@
+.git
+.github
+.gradle
+.idea
+.kotlin
+.vscode
+build
+docs
+tasks
+*.md
+compose.yaml
+LICENSE

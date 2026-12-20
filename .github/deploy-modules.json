@@ -1,0 +1,42 @@
+{
+  "deploymentMode": "single-artifact",
+  "sharedPaths": [
+    "build.gradle.kts",
+    "settings.gradle.kts",
+    "gradle/**",
+    "gradlew",
+    "gradlew.bat",
+    "Dockerfile",
+    ".dockerignore",
+    "src/main/proto/**",
+    "src/main/resources/**",
+    "src/main/kotlin/**/shared/**",
+    "src/main/kotlin/**/config/**",
+    "src/main/kotlin/*Application.kt",
+    "src/main/kotlin/**/*Application.kt"
+  ],
+  "ignoredPaths": [
+    "docs/**",
+    "tasks/**",
+    "*.md",
+    ".gitignore",
+    ".gitattributes",
+    ".sdkmanrc",
+    "LICENSE",
+    ".github/**"
+  ],
+  "modules": {
+    "product": {
+      "paths": [
+        "src/main/kotlin/**/product/**"
+      ],
+      "workload": "product"
+    },
+    "order": {
+      "paths": [
+        "src/main/kotlin/**/order/**"
+      ],
+      "workload": "order"
+    }
+  }
+}

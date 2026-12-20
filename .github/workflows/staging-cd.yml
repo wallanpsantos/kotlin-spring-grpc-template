@@ -1,0 +1,94 @@
+name: CD - Deploy Staging
+
+on:
+  push:
+    branches: [development]
+  workflow_call:
+    inputs:
+      reason:
+        description: 'Motivo do deploy em Staging'
+        required: false
+        type: string
+        default: 'Reset da branch development a partir da main'
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: cd-staging
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy-staging:
+    name: Build & Deploy Staging
+    if: github.event_name == 'workflow_call' || !contains(github.event.head_commit.message, 'X-Staging-Ephemeral: true')
+    runs-on: ubuntu-latest
+    environment: staging
+    steps:
+      - name: Checkout da branch development
+        uses: actions/checkout@v4
+        with:
+          ref: development
+
+      - name: Configurar Java 25 LTS (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Configurar Gradle Wrapper e cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Executar suíte de verificação antes do deploy
+        run: ./gradlew check --no-daemon
+
+      - name: Preparar metadados da imagem OCI
+        id: meta
+        env:
+          REPO_NAME: ${{ github.repository }}
+        run: |
+          IMAGE_NAME=$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]')
+          COMMIT_SHA=$(git rev-parse HEAD)
+          SHORT_SHA="${COMMIT_SHA:0:12}"
+          echo "image_name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "short_sha=$SHORT_SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Autenticar no GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Construir e publicar imagem Staging no GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.image_name }}:staging
+            ghcr.io/${{ steps.meta.outputs.image_name }}:staging-${{ steps.meta.outputs.short_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Deploy em Staging
+        env:
+          IMAGE_NAME: ${{ steps.meta.outputs.image_name }}
+          SHORT_SHA: ${{ steps.meta.outputs.short_sha }}
+          DEPLOY_REASON: ${{ inputs.reason || 'Merge em development (PR temp/staging)' }}
+        run: |
+          # ====================================================================
+          # Gancho de deploy para projetos derivados deste template:
+          # Substitua ou complemente abaixo com kubectl / helm / Cloud CLI
+          # usando as credenciais configuradas no Environment "staging".
+          # ====================================================================
+          {
+            echo "### Deploy em Staging concluído (Template)"
+            echo "- **Motivo:** $DEPLOY_REASON"
+            echo "- **Branch:** \`development\`"
+            echo "- **Imagem publicada:** \`ghcr.io/$IMAGE_NAME:staging\` (\`staging-$SHORT_SHA\`)"
+          } >> "$GITHUB_STEP_SUMMARY"

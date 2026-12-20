@@ -1,0 +1,408 @@
+name: CD - Deploy Production
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      source_ref:
+        description: 'Tag (ex.: v1.0.0) ou main'
+        required: true
+        type: string
+        default: 'main'
+      deploy_scope:
+        description: 'Escopo de deploy em Produção'
+        required: true
+        type: choice
+        default: 'changed'
+        options:
+          - changed
+          - module
+          - all
+      target_module:
+        description: 'Módulo específico quando deploy_scope = module (ex.: product, order)'
+        required: false
+        type: string
+        default: ''
+      baseline_ref:
+        description: 'Ref base opcional para modo changed (vazio = tag prod-deployed ou última tag v*)'
+        required: false
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cd-production
+  cancel-in-progress: false
+
+jobs:
+  plan-deployment:
+    name: Planejar Deploy PRD
+    runs-on: ubuntu-latest
+    outputs:
+      should_deploy: ${{ steps.plan.outputs.should_deploy }}
+      target_sha: ${{ steps.plan.outputs.target_sha }}
+      resolved_ref: ${{ steps.plan.outputs.resolved_ref }}
+      modules_json: ${{ steps.plan.outputs.modules_json }}
+      update_baseline: ${{ steps.plan.outputs.update_baseline }}
+      summary_reason: ${{ steps.plan.outputs.summary_reason }}
+    steps:
+      - name: Checkout completo para resolução de tags e diffs
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Validar origem e resolver módulos para deploy em Produção
+        id: plan
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_SOURCE_REF: ${{ inputs.source_ref }}
+          INPUT_DEPLOY_SCOPE: ${{ inputs.deploy_scope }}
+          INPUT_TARGET_MODULE: ${{ inputs.target_module }}
+          INPUT_BASELINE_REF: ${{ inputs.baseline_ref }}
+        run: |
+          set -euo pipefail
+
+          git fetch --tags --force --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+          if [[ "$EVENT_NAME" == "release" ]]; then
+            SOURCE_REF="$RELEASE_TAG"
+            DEPLOY_SCOPE="all"
+            TARGET_MODULE=""
+            BASELINE_REF=""
+          else
+            SOURCE_REF="$INPUT_SOURCE_REF"
+            DEPLOY_SCOPE="$INPUT_DEPLOY_SCOPE"
+            TARGET_MODULE="$INPUT_TARGET_MODULE"
+            BASELINE_REF="$INPUT_BASELINE_REF"
+          fi
+
+          if [[ "$SOURCE_REF" == "main" ]]; then
+            TARGET_SHA=$(git rev-parse origin/main)
+            RESOLVED_REF="main"
+          else
+            TARGET_SHA=$(git rev-parse --verify --quiet "refs/tags/${SOURCE_REF}^{commit}" || true)
+            if [[ -z "$TARGET_SHA" ]]; then
+              echo "::error::Referência '$SOURCE_REF' inválida. Utilize 'main' ou uma tag existente originada da 'main'."
+              exit 1
+            fi
+            if ! git merge-base --is-ancestor "$TARGET_SHA" origin/main 2>/dev/null; then
+              echo "::error::A tag '$SOURCE_REF' ($TARGET_SHA) não pertence ao histórico da branch 'main'. Deploy em Produção bloqueado."
+              exit 1
+            fi
+            RESOLVED_REF="$SOURCE_REF"
+          fi
+
+          if git log --format=%B "$TARGET_SHA" -n 25 | grep -Fq "X-Staging-Ephemeral: true"; then
+            echo "::error::Marcador efêmero de Staging detectado no histórico de '$RESOLVED_REF'. Deploy em Produção bloqueado."
+            exit 1
+          fi
+
+          BASELINE_SHA=""
+          BASELINE_LABEL=""
+          CHANGED_FILES_FILE=$(mktemp)
+          trap 'rm -f "$CHANGED_FILES_FILE"' EXIT
+
+          if [[ "$DEPLOY_SCOPE" == "changed" ]]; then
+            if [[ -n "$BASELINE_REF" ]]; then
+              BASELINE_SHA=$(git rev-parse --verify --quiet "${BASELINE_REF}^{commit}" || git rev-parse --verify --quiet "origin/${BASELINE_REF}^{commit}" || true)
+              if [[ -z "$BASELINE_SHA" ]]; then
+                echo "::error::baseline_ref '$BASELINE_REF' não encontrada no repositório."
+                exit 1
+              fi
+              BASELINE_LABEL="$BASELINE_REF"
+            elif git rev-parse --verify --quiet "refs/tags/prod-deployed^{commit}" >/dev/null; then
+              BASELINE_SHA=$(git rev-parse "refs/tags/prod-deployed^{commit}")
+              BASELINE_LABEL="prod-deployed"
+            else
+              PREV_TAG=$(git tag --merged "$TARGET_SHA" --sort=-v:refname "v*" | grep -Fxv "$SOURCE_REF" | head -n 1 || true)
+              if [[ -n "$PREV_TAG" ]]; then
+                BASELINE_SHA=$(git rev-parse "refs/tags/${PREV_TAG}^{commit}")
+                BASELINE_LABEL="$PREV_TAG"
+              fi
+            fi
+
+            if [[ -n "$BASELINE_SHA" ]]; then
+              git diff --name-only "$BASELINE_SHA" "$TARGET_SHA" > "$CHANGED_FILES_FILE"
+            fi
+          fi
+
+          export TARGET_SHA RESOLVED_REF DEPLOY_SCOPE TARGET_MODULE BASELINE_SHA BASELINE_LABEL CHANGED_FILES_FILE
+          python3 - <<'PY'
+          import json
+          import os
+          import posixpath
+          import re
+          from pathlib import Path
+
+          def glob_to_regex(pattern: str) -> re.Pattern[str]:
+              parts = ["^"]
+              i = 0
+              n = len(pattern)
+              while i < n:
+                  if pattern[i:i+3] == "**/":
+                      parts.append("(?:.+/)?")
+                      i += 3
+                  elif pattern[i:i+2] == "**":
+                      parts.append(".*")
+                      i += 2
+                  elif pattern[i] == "*":
+                      parts.append("[^/]*")
+                      i += 1
+                  elif pattern[i] == "?":
+                      parts.append("[^/]")
+                      i += 1
+                  else:
+                      parts.append(re.escape(pattern[i]))
+                      i += 1
+              parts.append("$")
+              return re.compile("".join(parts))
+
+          def matches_any(path: str, patterns: list[str]) -> bool:
+              name = posixpath.basename(path)
+              for pattern in patterns:
+                  regex = glob_to_regex(pattern)
+                  if regex.match(path):
+                      return True
+                  if "/" not in pattern and regex.match(name):
+                      return True
+              return False
+
+          config = json.loads(Path(".github/deploy-modules.json").read_text(encoding="utf-8"))
+          modules_cfg: dict = config["modules"]
+          all_modules = list(modules_cfg.keys())
+          shared_paths = config.get("sharedPaths", [])
+          ignored_paths = config.get("ignoredPaths", [])
+
+          deploy_scope = os.environ["DEPLOY_SCOPE"]
+          target_module = os.environ["TARGET_MODULE"].strip()
+          baseline_sha = os.environ.get("BASELINE_SHA", "").strip()
+          baseline_label = os.environ.get("BASELINE_LABEL", "").strip()
+          changed_file = Path(os.environ["CHANGED_FILES_FILE"])
+
+          should_deploy = False
+          selected_modules: list[str] = []
+          update_baseline = False
+          reason = ""
+
+          if deploy_scope == "all":
+              selected_modules = all_modules
+              should_deploy = len(selected_modules) > 0
+              update_baseline = should_deploy
+              reason = "Deploy completo solicitado (deploy_scope = all / release)."
+          elif deploy_scope == "module":
+              if target_module not in modules_cfg:
+                  raise SystemExit(
+                      f"::error::Módulo '{target_module}' não encontrado em .github/deploy-modules.json. "
+                      f"Opções válidas: {', '.join(all_modules)}"
+                  )
+              selected_modules = [target_module]
+              should_deploy = True
+              update_baseline = False
+              reason = f"Deploy unitário solicitado para o módulo '{target_module}'."
+          elif deploy_scope == "changed":
+              if not baseline_sha:
+                  selected_modules = all_modules
+                  should_deploy = len(selected_modules) > 0
+                  update_baseline = should_deploy
+                  reason = "Nenhuma baseline anterior encontrada (deploy inicial de todos os módulos)."
+              else:
+                  raw_files = [
+                      line.strip()
+                      for line in changed_file.read_text(encoding="utf-8").splitlines()
+                      if line.strip()
+                  ]
+                  effective_files = [f for f in raw_files if not matches_any(f, ignored_paths)]
+
+                  if not effective_files:
+                      selected_modules = []
+                      should_deploy = False
+                      update_baseline = False
+                      reason = f"Apenas arquivos ignorados (ex.: docs) alterados desde '{baseline_label}'. Deploy dispensado."
+                  else:
+                      shared_or_outside = False
+                      touched_modules: list[str] = []
+                      for f in effective_files:
+                          if matches_any(f, shared_paths):
+                              shared_or_outside = True
+                              break
+                          matched_mod = False
+                          for mod_name, mod_def in modules_cfg.items():
+                              if matches_any(f, mod_def.get("paths", [])):
+                                  if mod_name not in touched_modules:
+                                      touched_modules.append(mod_name)
+                                  matched_mod = True
+                          if not matched_mod:
+                              shared_or_outside = True
+                              break
+
+                      if shared_or_outside:
+                          selected_modules = all_modules
+                          should_deploy = len(selected_modules) > 0
+                          update_baseline = should_deploy
+                          reason = (
+                              f"Alteração detectada em arquivos compartilhados/fora dos módulos desde '{baseline_label}'; "
+                              "todos os módulos serão implantados."
+                          )
+                      elif touched_modules:
+                          selected_modules = touched_modules
+                          should_deploy = True
+                          update_baseline = True
+                          reason = (
+                              f"Apenas módulos alterados desde '{baseline_label}' selecionados: "
+                              f"{', '.join(selected_modules)}."
+                          )
+                      else:
+                          selected_modules = []
+                          should_deploy = False
+                          update_baseline = False
+                          reason = f"Nenhum módulo afetado desde '{baseline_label}'."
+
+          github_output = Path(os.environ["GITHUB_OUTPUT"])
+          with github_output.open("a", encoding="utf-8") as fh:
+              fh.write(f"should_deploy={'true' if should_deploy else 'false'}\n")
+              fh.write(f"target_sha={os.environ['TARGET_SHA']}\n")
+              fh.write(f"resolved_ref={os.environ['RESOLVED_REF']}\n")
+              fh.write(f"modules_json={json.dumps(selected_modules)}\n")
+              fh.write(f"update_baseline={'true' if update_baseline else 'false'}\n")
+              fh.write(f"summary_reason={reason}\n")
+
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          with summary_path.open("a", encoding="utf-8") as fh:
+              fh.write("### Plano de Deploy em Produção\n")
+              fh.write(f"- **Origem:** `{os.environ['RESOLVED_REF']}` (`{os.environ['TARGET_SHA'][:12]}`)\n")
+              fh.write(f"- **Modo:** `{deploy_scope}`\n")
+              fh.write(f"- **Módulos selecionados:** `{', '.join(selected_modules) if selected_modules else 'nenhum'}`\n")
+              fh.write(f"- **Motivo:** {reason}\n")
+          PY
+
+  build-and-publish:
+    name: Build, Check & Publicar Imagem PRD
+    needs: plan-deployment
+    if: needs.plan-deployment.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_name: ${{ steps.meta.outputs.image_name }}
+      image_tag_ref: ${{ steps.meta.outputs.image_tag_ref }}
+      image_tag_sha: ${{ steps.meta.outputs.image_tag_sha }}
+    steps:
+      - name: Checkout do commit alvo validado
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan-deployment.outputs.target_sha }}
+
+      - name: Configurar Java 25 LTS (Temurin)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Configurar Gradle Wrapper e cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Validar suíte completa antes do rollout
+        run: ./gradlew check --no-daemon
+
+      - name: Preparar tags OCI de Produção
+        id: meta
+        env:
+          REPO_NAME: ${{ github.repository }}
+          RESOLVED_REF: ${{ needs.plan-deployment.outputs.resolved_ref }}
+          TARGET_SHA: ${{ needs.plan-deployment.outputs.target_sha }}
+        run: |
+          IMAGE_NAME=$(echo "$REPO_NAME" | tr '[:upper:]' '[:lower:]')
+          SAFE_REF=$(printf '%s' "$RESOLVED_REF" | tr '/:' '--')
+          SHORT_SHA="${TARGET_SHA:0:12}"
+          echo "image_name=$IMAGE_NAME" >> "$GITHUB_OUTPUT"
+          echo "image_tag_ref=prod-${SAFE_REF}" >> "$GITHUB_OUTPUT"
+          echo "image_tag_sha=prod-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+      - name: Autenticar no GitHub Container Registry (GHCR)
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Configurar Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Construir e publicar imagem Produção no GHCR
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ghcr.io/${{ steps.meta.outputs.image_name }}:${{ steps.meta.outputs.image_tag_ref }}
+            ghcr.io/${{ steps.meta.outputs.image_name }}:${{ steps.meta.outputs.image_tag_sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-production:
+    name: Deploy PRD (${{ matrix.module }})
+    needs: [plan-deployment, build-and-publish]
+    if: needs.plan-deployment.outputs.should_deploy == 'true'
+    runs-on: ubuntu-latest
+    environment: production
+    strategy:
+      fail-fast: true
+      matrix:
+        module: ${{ fromJson(needs.plan-deployment.outputs.modules_json) }}
+    steps:
+      - name: Checkout mínimo para ler mapa de módulos
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan-deployment.outputs.target_sha }}
+          sparse-checkout: |
+            .github/deploy-modules.json
+
+      - name: Executar deploy do módulo em Produção
+        env:
+          TARGET_MODULE: ${{ matrix.module }}
+          RESOLVED_REF: ${{ needs.plan-deployment.outputs.resolved_ref }}
+          TARGET_SHA: ${{ needs.plan-deployment.outputs.target_sha }}
+          IMAGE_NAME: ${{ needs.build-and-publish.outputs.image_name }}
+          IMAGE_TAG_REF: ${{ needs.build-and-publish.outputs.image_tag_ref }}
+          IMAGE_TAG_SHA: ${{ needs.build-and-publish.outputs.image_tag_sha }}
+          SUMMARY_REASON: ${{ needs.plan-deployment.outputs.summary_reason }}
+        run: |
+          WORKLOAD=$(python3 -c 'import json, os; cfg = json.load(open(".github/deploy-modules.json", encoding="utf-8")); print(cfg["modules"][os.environ["TARGET_MODULE"]]["workload"])')
+
+          # ====================================================================
+          # Gancho de deploy para projetos derivados deste template:
+          # Substitua ou complemente abaixo com kubectl / helm / Cloud CLI
+          # usando as credenciais configuradas no Environment "production".
+          # ====================================================================
+          {
+            echo "### Deploy em Produção concluído — módulo \`$TARGET_MODULE\` (workload \`$WORKLOAD\`)"
+            echo "- **Origem:** \`$RESOLVED_REF\` (\`${TARGET_SHA:0:12}\`)"
+            echo "- **Imagem publicada:** \`ghcr.io/$IMAGE_NAME:$IMAGE_TAG_REF\` (\`$IMAGE_TAG_SHA\`)"
+            echo "- **Motivo:** $SUMMARY_REASON"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  update-prod-baseline:
+    name: Atualizar tag baseline prod-deployed
+    needs: [plan-deployment, deploy-production]
+    if: needs.plan-deployment.outputs.should_deploy == 'true' && needs.plan-deployment.outputs.update_baseline == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout mínimo para atualizar tag prod-deployed
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan-deployment.outputs.target_sha }}
+          fetch-depth: 1
+
+      - name: Mover tag prod-deployed para o commit implantado
+        env:
+          TARGET_SHA: ${{ needs.plan-deployment.outputs.target_sha }}
+        run: |
+          git push --force origin "$TARGET_SHA:refs/tags/prod-deployed"
+          echo "Tag \`prod-deployed\` atualizada para \`${TARGET_SHA:0:12}\`." >> "$GITHUB_STEP_SUMMARY"
