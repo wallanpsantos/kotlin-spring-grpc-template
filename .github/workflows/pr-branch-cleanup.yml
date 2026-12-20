@@ -1,0 +1,52 @@
+name: PR Branch Cleanup
+
+on:
+  pull_request:
+    types: [closed]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  cleanup-merged-branch:
+    name: Limpeza condicional de branch e atualização de Stacked PRs
+    if: github.event.pull_request.merged == true && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Processar branch mergeada e redirecionar PRs empilhados
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$HEAD_REF" == "main" || "$HEAD_REF" == "development" ]]; then
+            echo "Branch protegida ('$HEAD_REF') preservada." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          ENCODED_HEAD_REF=$(python3 -c 'import os, urllib.parse; print(urllib.parse.quote(os.environ["HEAD_REF"], safe=""))')
+
+          if [[ "$BASE_REF" == "development" ]]; then
+            if [[ "$HEAD_REF" == temp/* ]]; then
+              gh api -X DELETE "repos/$REPO/git/refs/heads/$ENCODED_HEAD_REF" || true
+              echo "PR #$PR_NUMBER mergeado em \`development\`: branch temporária \`$HEAD_REF\` removida." >> "$GITHUB_STEP_SUMMARY"
+            else
+              echo "PR #$PR_NUMBER mergeado em \`development\`: branch \`$HEAD_REF\` preservada para futuro PR na \`main\`." >> "$GITHUB_STEP_SUMMARY"
+            fi
+            exit 0
+          fi
+
+          # Redireciona PRs empilhados (Stacked PRs) cuja base era a branch recém-mergeada
+          OPEN_STACKED=$(gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[] | select(.base.ref == env.HEAD_REF) | .number' || true)
+          for STACKED_PR in $OPEN_STACKED; do
+            gh api -X PATCH "repos/$REPO/pulls/$STACKED_PR" -f base="$BASE_REF" >/dev/null
+            echo "- PR empilhado #$STACKED_PR redirecionado de \`$HEAD_REF\` para \`$BASE_REF\`." >> "$GITHUB_STEP_SUMMARY"
+          done
+
+          gh api -X DELETE "repos/$REPO/git/refs/heads/$ENCODED_HEAD_REF" || true
+          echo "PR #$PR_NUMBER mergeado em \`$BASE_REF\`: branch \`$HEAD_REF\` removida." >> "$GITHUB_STEP_SUMMARY"
