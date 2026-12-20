@@ -1,0 +1,5 @@
+# Enable auto-env through the sdkman_auto_env config
+# Add key=value pairs of SDKs to use below
+java=25.0.5.1+2-tem
+gradle=9.9.4
+kotlin=2.4.21

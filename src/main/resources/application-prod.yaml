@@ -1,0 +1,29 @@
+# Perfil recomendado para produção (ativar com `SPRING_PROFILES_ACTIVE=prod`).
+# Desabilita endpoints exploratórios/introspectivos e reduz amostragem de tracing por padrão.
+# Para TLS/mTLS gRPC com SSL Bundles do Spring Boot 4.2, configure em ambiente produtivo:
+#   spring.grpc.server.ssl.bundle=<nome-bundle>
+#   spring.grpc.client.channel.product-catalog.ssl.bundle=<nome-bundle>
+spring:
+  grpc:
+    server:
+      reflection:
+        enabled: ${GRPC_REFLECTION_ENABLED:false}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: ${MANAGEMENT_ENDPOINTS_WEB_EXPOSURE_INCLUDE:health}
+  endpoint:
+    health:
+      show-details: never
+      show-components: never
+  tracing:
+    sampling:
+      probability: ${TRACING_SAMPLING_PROBABILITY:0.1}
+
+springdoc:
+  api-docs:
+    enabled: ${SPRINGDOC_ENABLED:false}
+  swagger-ui:
+    enabled: ${SPRINGDOC_ENABLED:false}

@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, edited]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  lineage-guard:
+    name: PR Lineage Guard
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do commit head do PR
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0
+
+      - name: Validar linhagem da branch contra main e development
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          HEAD_REF: ${{ github.head_ref }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+
+          HAS_DEV="false"
+          if git ls-remote --exit-code --heads origin development >/dev/null 2>&1; then
+            git fetch --no-tags origin +refs/heads/development:refs/remotes/origin/development
+            HAS_DEV="true"
+          fi
+
+          if ! git merge-base origin/main "$HEAD_SHA" >/dev/null 2>&1; then
+            echo "::error::A branch '$HEAD_REF' não compartilha ancestralidade com origin/main."
+            exit 1
+          fi
+
+          MARKER_COMMITS=$(git log --format=%H --grep="X-Staging-Ephemeral: true" --fixed-strings "origin/main..$HEAD_SHA" || true)
+
+          if [[ "$BASE_REF" != "development" ]]; then
+            if [[ "$HEAD_REF" == "development" ]]; then
+              echo "::error::A branch 'development' não pode abrir PR para '$BASE_REF'."
+              exit 1
+            fi
+
+            if [[ "$BASE_REF" == "main" && "$HEAD_REF" == temp/* ]]; then
+              echo "::error::Branches 'temp/*' são exclusivas para testes em 'development' e não podem ser mergeadas na 'main'."
+              exit 1
+            fi
+
+            if [[ "$HAS_DEV" == "true" ]] && git merge-base --is-ancestor origin/development "$HEAD_SHA" 2>/dev/null; then
+              echo "::error::A branch '$HEAD_REF' contém o histórico da 'development' atual e não pode ir para '$BASE_REF'."
+              exit 1
+            fi
+
+            if [[ -n "$MARKER_COMMITS" ]]; then
+              echo "::error::A branch '$HEAD_REF' herdou histórico da branch efêmera 'development' (marcador X-Staging-Ephemeral: true). Crie uma branch limpa a partir da 'main' (ou da sua branch de stack derivada da 'main') e aplique apenas seus commits."
+              exit 1
+            fi
+          else
+            if [[ "$HEAD_REF" != temp/* && -n "$MARKER_COMMITS" ]]; then
+              echo "::error::A branch '$HEAD_REF' não usa o prefixo 'temp/', mas contém histórico da 'development' (X-Staging-Ephemeral: true). Nunca resolva conflitos puxando 'development' para uma branch destinada à 'main'; crie uma branch 'temp/...' apenas para testar conflitos em Staging."
+              exit 1
+            fi
+
+            if [[ "$HEAD_REF" == temp/* && -n "$MARKER_COMMITS" ]]; then
+              if [[ "$HAS_DEV" != "true" ]]; then
+                echo "::error::A branch '$HEAD_REF' contém marcador efêmero de uma 'development' inexistente."
+                exit 1
+              fi
+
+              for COMMIT in $MARKER_COMMITS; do
+                if ! git merge-base --is-ancestor "$COMMIT" origin/development 2>/dev/null; then
+                  echo "::error::A branch temporária '$HEAD_REF' carrega marcador da 'development' antiga já descartada ($COMMIT). Recrie 'temp/...' a partir da sua feature ou da 'main'."
+                  exit 1
+                fi
+              done
+            fi
+          fi
+
+          {
+            echo "### PR Lineage Guard aprovado"
+            echo "- **Origem:** \`$HEAD_REF\` (\`${HEAD_SHA:0:12}\`)"
+            echo "- **Destino:** \`$BASE_REF\`"
+            echo "- **Status:** Sem contaminação da branch efêmera \`development\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  build-and-test:
+    name: Build & Check (Java 25)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout do código
+        uses: actions/checkout@v7
+
+      - name: Configurar Java 25 LTS (Temurin)
+        uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+
+      - name: Configurar Gradle Wrapper e cache
+        uses: gradle/actions/setup-gradle@v6
+
+      - name: Executar verificações completas e empacotamento
+        run: ./gradlew check bootJar --no-daemon
+
+      - name: Publicar relatórios de teste em caso de falha
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: test-reports
+          path: build/reports/tests/test/

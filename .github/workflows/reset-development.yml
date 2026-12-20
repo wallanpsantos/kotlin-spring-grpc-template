@@ -1,0 +1,85 @@
+name: Reset Development (Staging)
+
+on:
+  schedule:
+    # Toda segunda-feira às 06:00 BRT (09:00 UTC)
+    - cron: '0 9 * * 1'
+  workflow_dispatch:
+    inputs:
+      deploy_staging:
+        description: 'Executar deploy automático em Staging após recriar a branch development'
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: reset-development
+  cancel-in-progress: false
+
+jobs:
+  reset-branch:
+    name: Recriar development a partir da main
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    outputs:
+      main_sha: ${{ steps.reset.outputs.main_sha }}
+      dev_sha: ${{ steps.reset.outputs.dev_sha }}
+    steps:
+      - name: Gerar token da GitHub App (se configurada na organização)
+        id: app-token
+        if: ${{ vars.DEV_RESET_APP_ID != '' }}
+        uses: actions/create-github-app-token@v3
+        with:
+          app-id: ${{ vars.DEV_RESET_APP_ID }}
+          private-key: ${{ secrets.DEV_RESET_APP_PRIVATE_KEY }}
+
+      - name: Checkout da branch main com histórico completo
+        uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+          token: ${{ steps.app-token.outputs.token || secrets.DEV_RESET_TOKEN || github.token }}
+
+      - name: Resetar development sem excluir a branch
+        id: reset
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          MAIN_SHA=$(git rev-parse origin/main)
+
+          git checkout -B development origin/main
+          git -c user.name="github-actions[bot]" \
+              -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+              commit --allow-empty \
+              -m ":wrench: chore(staging): resetar development a partir da main" \
+              -m "X-Staging-Ephemeral: true"
+
+          DEV_SHA=$(git rev-parse HEAD)
+          git push --force origin HEAD:refs/heads/development
+
+          echo "main_sha=$MAIN_SHA" >> "$GITHUB_OUTPUT"
+          echo "dev_sha=$DEV_SHA" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "### Branch \`development\` recriada a partir da \`main\`"
+            echo "- **Base (\`main\`):** \`$MAIN_SHA\`"
+            echo "- **Novo topo (\`development\`):** \`$DEV_SHA\`"
+            echo "- **Marcador aplicado:** \`X-Staging-Ephemeral: true\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  deploy-staging:
+    name: Redeploy automático de Staging
+    needs: reset-branch
+    if: ${{ github.event_name == 'schedule' || inputs.deploy_staging != false }}
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/staging-cd.yml
+    with:
+      reason: 'Reset programado/manual da branch development a partir da main'
+    secrets: inherit
